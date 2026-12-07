@@ -359,7 +359,14 @@ function Module.install(GDD)
         self.currNodeCount = nodeCount or self.currNodeCount
         self.lastNodeCount = self.currNodeCount
 
-        self:notifyRunFinished( { nodes = GD_DUMP_MONITOR_NODES or {}, nodesAbs = GD_DUMP_MONITOR_NODES_ABS or {}, } )
+        self:notifyRunFinished(
+          {
+            nodes = GD_DUMP_MONITOR_NODES or {},
+            nodesAbs = GD_DUMP_MONITOR_NODES_ABS or {},
+            nodeInstances = GD_DUMP_MONITOR_NODE_INSTANCES or {},
+            nodeInstancesAbs = GD_DUMP_MONITOR_NODE_INSTANCES_ABS or {},
+          }
+        )
       end
 
       function monitor:nodeCountInc()
@@ -605,17 +612,41 @@ function Module.install(GDD)
         return (iteration & BUDGET_CHECK_MASK) == 0 and self:shouldStop(true)
       end
 
-      local function cloneArrayAsMap(nodes, scriptNames)
+      local function cloneArraysAsMaps(nodes, scriptNames)
         local result = {} -- { name : addr }
         local resultAbs = {} -- { name : addr }
+        local instances = {} -- { name : { addr, ... } }
+        local instancesAbs = {} -- { name : { addr, ... } }
+
         for i, nodeAddr in ipairs(nodes) do
-          local scriptName, longName = getScriptLookupNames(scriptNames[i])
+          local scriptName, longName = getScriptLookupNames( scriptNames[i] )
+
           if scriptName and scriptName ~= 'N??' and longName and longName ~= '' then
             result[scriptName] = nodeAddr
             resultAbs[longName] = nodeAddr
+
+            local scriptInstances = instances[scriptName]
+
+            if scriptInstances == nil then
+              scriptInstances = {}
+              instances[scriptName] = scriptInstances
+            end
+
+            scriptInstances[ #scriptInstances + 1 ] = nodeAddr
+
+            local absoluteInstances = instancesAbs[longName]
+
+            if absoluteInstances == nil then
+              absoluteInstances = {}
+              instancesAbs[longName] = absoluteInstances
+            end
+
+            absoluteInstances[ #absoluteInstances + 1 ] = nodeAddr
           end
+
         end
-        return result, resultAbs
+
+        return result, resultAbs, instances, instancesAbs
       end
 
       local rootChildren, rootChildrenSize = getRootChildren()
@@ -627,8 +658,8 @@ function Module.install(GDD)
         end
       end
 
-      local nodes, nodesAbs = cloneArrayAsMap(dumpContext.dumpedNodes, dumpContext.dumpedScriptNames)
-      return nodes, nodesAbs, dumpContext.nodeCount
+      local nodes, nodesAbs, nodeInstances, nodeInstancesAbs = cloneArraysAsMaps( dumpContext.dumpedNodes, dumpContext.dumpedScriptNames )
+      return nodes, nodesAbs, nodeInstances, nodeInstancesAbs, dumpContext.nodeCount
     end
 
     local function monitorErrorHandler(err)
@@ -639,20 +670,22 @@ function Module.install(GDD)
       thr.Name = "GD Node Monitor Service"
       GD_DUMP_MONITOR_NODES = {};
       GD_DUMP_MONITOR_NODES_ABS = {};
+      GD_DUMP_MONITOR_NODE_INSTANCES = {};
+      GD_DUMP_MONITOR_NODE_INSTANCES_ABS = {};
       GD_REGISTERED_NODES = {};
       GD_REGISTERED_NODES_ABS = {};
 
       local startupCleanupOk, startupCleanupError = pcall(reconcileDumpedNodes, {}, {})
-      if not startupCleanupOk then
-        print( "GD Node Monitor startup cleanup failed: " .. tostring(startupCleanupError) )
-      end
+      if not startupCleanupOk then print( "GD Node Monitor startup cleanup failed: " .. tostring(startupCleanupError) ) end
 
       while not thr.Terminated and isAttachedProcessCurrent() do
 
         GDDEFS.Monitor:startRun()
 
+        local state = disableLuaDebug()
+
         local startedAt = getTickCount()
-        local ok, nodes, nodesAbs, nodeCount = xpcall(nodeMonitorPass, monitorErrorHandler, thr)
+        local ok, nodes, nodesAbs, nodeInstances, nodeInstancesAbs, nodeCount = xpcall(nodeMonitorPass, monitorErrorHandler, thr)
 
         -- no publish/notify from a pass crossing detach/reattach/etc
         if thr.Terminated or not isAttachedProcessCurrent() then break end
@@ -660,6 +693,8 @@ function Module.install(GDD)
         if ok then
           GD_DUMP_MONITOR_NODES = nodes or {}
           GD_DUMP_MONITOR_NODES_ABS = nodesAbs or {}
+          GD_DUMP_MONITOR_NODE_INSTANCES = nodeInstances or {}
+          GD_DUMP_MONITOR_NODE_INSTANCES_ABS = nodeInstancesAbs or {}
 
           local publishOk, publishError = pcall( reconcileDumpedNodes, GD_DUMP_MONITOR_NODES, GD_DUMP_MONITOR_NODES_ABS )
           if not publishOk then
@@ -672,12 +707,16 @@ function Module.install(GDD)
           print("GD Node Monitor run failed; retrying next poll:\n" .. tostring(nodes))
           GD_DUMP_MONITOR_NODES = {}
           GD_DUMP_MONITOR_NODES_ABS = {}
+          GD_DUMP_MONITOR_NODE_INSTANCES = {}
+          GD_DUMP_MONITOR_NODE_INSTANCES_ABS = {}
           local clearOk, clearError = pcall( reconcileDumpedNodes, {}, {} )
           if not clearOk then print("GD Node Monitor symbol cleanup failed: " .. tostring(clearError)) end
           nodeCount = 0
         end
 
         GDDEFS.Monitor:endRun( getTickCount() - startedAt, nodeCount )
+
+        restoreLuaDebug(state)
 
         sleep( GDDEFS.Monitor:getCD() )
       end
@@ -686,6 +725,8 @@ function Module.install(GDD)
       if serviceState.generation == MONITOR_GENERATION then
         GD_DUMP_MONITOR_NODES = {}
         GD_DUMP_MONITOR_NODES_ABS = {}
+        GD_DUMP_MONITOR_NODE_INSTANCES = {}
+        GD_DUMP_MONITOR_NODE_INSTANCES_ABS = {}
         local cleanupOk, cleanupError = pcall(unregisterNodes)
         if not cleanupOk then print( "GD Node Monitor final cleanup failed: " .. tostring(cleanupError) ) end
         if monitor.MonitorThread == thr then monitor.MonitorThread = nil end

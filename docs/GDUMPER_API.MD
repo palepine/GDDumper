@@ -27,6 +27,18 @@ For the moment being, the doc isn't complete and features only most useful funct
 - `gd_getDumpedNode(nodeScriptName)`
 > If a node with this nodeScript name was discovered, returns its currently discovered address. The address might be any instance of the script that's attached to the root.
 
+- `gd_getDumpedNodes(nodeScriptName)`
+> Queries and returns currently discovered node addresses using the script.
+    
+    Notes:
+    - returns an empty table on no matching instances found.
+
+  ```lua
+  for _, nodeAddr in ipairs( gd_getDumpedNodes( 'NPCScript' ) ) do
+    print( string.format( 'npc instance: %X', nodeAddr) )
+  end
+  ```
+
 - `gd_registerNodeOffsets( nodeScriptName, namespace )`
 > Registers Variant offsets of the respective nodeScript name as `nodescriptname.healthfield` symbol whose value is the respective offset in the `Vector<Variant> members`.
 

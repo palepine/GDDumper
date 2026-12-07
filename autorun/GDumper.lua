@@ -6876,6 +6876,36 @@
       return GD_DUMP_MONITOR_NODES[nodeName]
     end
 
+    --- gets all currently discovered Nodes using a script
+    ---@param nodeName string
+    ---@return table
+    function GDAPI.gd_getDumpedNodes(nodeName)
+      assert( type(nodeName) == "string", 'Node name should be a string, instead got: ' .. type(nodeName) )
+      GDD.Utils.requireOffsetsDefined()
+
+      local instances
+
+      if GD_DUMP_MONITOR_NODE_INSTANCES_ABS then
+        instances = GD_DUMP_MONITOR_NODE_INSTANCES_ABS[nodeName]
+      end
+      
+      if instances == nil and GD_DUMP_MONITOR_NODE_INSTANCES then
+        instances = GD_DUMP_MONITOR_NODE_INSTANCES[nodeName]
+      end
+
+      local result = {}
+      
+      if instances == nil then
+        return result
+      end
+
+      for i = 1, #instances do
+        result[i] = instances[i]
+      end
+
+      return result
+    end
+
     --- prints all gathered nodeNames
     function GDAPI.gd_printDumped()
       GDD.Utils.requireOffsetsDefined()
@@ -7128,6 +7158,7 @@
   -- objects
   gd_mono_getObjectFromNode = GDAPI.gd_mono_getObjectFromNode
   gd_getDumpedNode = GDAPI.gd_getDumpedNode
+  gd_getDumpedNodes = GDAPI.gd_getDumpedNodes
   gd_registerNodeOffsets = GDAPI.gd_registerNodeOffsets
   gd_getObjectName = GDAPI.getGDObjectName
   gd_getNodeNameFromScript = GDAPI.gd_getNodeNameFromScript
