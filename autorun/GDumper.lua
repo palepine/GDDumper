@@ -24,6 +24,7 @@
   -- TODO: explore how timeconsuming would it be to pull off what gdsdecomp does with token streams for runtime decompilation and runtime re-compilation
   -- TODO: ObjectDB inspection
   -- TODO: selective dynamic address dump for a node's variants (arrays/dictionaries)
+  -- TODO: hide all internal api
 
 -- ///---///--///---///--///---///--///--///---///--///---///--///---///--///--///--/// PRIVATE OBJECT GRAPH
   local GDD =
@@ -45,6 +46,7 @@
       Objects = {},
       Script = {},
       Functions = {},
+      Patching = {},
       Constants = {},
       Dictionary = {},
       Array = {},
@@ -89,6 +91,19 @@
       moduleSpecs.FunctionDisassembler,
       moduleSpecs.NodeMonitor,
     }
+
+  local sharedResources = package.loaded['GDDumper.resources']
+  if type(sharedResources) ~= 'table' then
+    sharedResources = {}
+    package.loaded['GDDumper.resources'] = sharedResources
+  end
+  sharedResources.functionPatches = sharedResources.functionPatches or
+  {
+    processId = nil,
+    nextId = 1,
+    active = {},
+  }
+  sharedResources.customTypes = sharedResources.customTypes or {}
 
 -- ///---///--///---///--///---///--///--///---///--///---///--///---///--///--///--/// LOCAL HELPERS
 
@@ -1188,6 +1203,89 @@
       else
         GDDEFS.GD4_STRING_EXISTS = false
       end
+    end
+
+    --- Register CE type for Variant numeric
+    function GDD.Types.checkGDVariantNumberType()
+      local typeName = 'GDNum'
+
+      local function getNumericVariantKind(valueAddress)
+        -- if type(valueAddress) ~= 'number' or valueAddress == 0 then return nil, 'Variant value address is unavailable' end
+        if type(valueAddress) ~= 'number' or valueAddress == 0 then return nil end
+
+        local typeEnum = readInteger( valueAddress - 0x8 )
+        -- if typeEnum == nil then return nil, 'Variant type enum is unreadable' end
+        if typeEnum == nil then return nil end
+
+        local kind = GDD.Types.getGDTypeName( typeEnum )
+
+        -- if kind ~= 'INT' and kind ~= 'FLOAT' then return nil, ('Variant type %s is not supported by %s'):format( tostring(kind), typeName ) end
+        if kind ~= 'INT' and kind ~= 'FLOAT' then return nil end
+
+        return kind
+      end
+
+      local function variantNumberBytesToValue(_, _, _, _, _, _, _, _, valueAddress)
+        local kind = getNumericVariantKind(valueAddress)
+        if not kind then return -67676767 end
+
+        if kind == 'INT' then
+          local integer = readInteger( valueAddress, true )
+          if integer == nil then return -67676767 end
+
+          return integer
+        end
+
+        local number = readDouble(valueAddress)
+        if number == nil then return -67676767 end
+
+        return number
+      end
+
+      local function variantNumberValueToBytes(value, valueAddress)
+        local kind = getNumericVariantKind(valueAddress)
+        if not kind then return end -- error('Variant value address not read')
+
+        local number = tonumber(value)
+        if number == nil then error('Value not converted to lnum') end
+
+        if kind == 'INT' then
+          local integer = math.tointeger(number)
+          if integer == nil or integer < -0x80000000 or integer > 0x7FFFFFFF then return end
+          if not writeInteger( valueAddress, integer ) then
+            return
+          end
+
+        elseif not writeDouble( valueAddress, number ) then
+          return
+        end
+
+        -- still expecting to return the bytes
+        local bytes = readBytes( valueAddress, 8, true )
+        if type(bytes) ~= 'table' then return end
+        return table.unpack( bytes )
+      end
+
+      sharedResources.variantNumberBytesToValue = variantNumberBytesToValue
+      sharedResources.variantNumberValueToBytes = variantNumberValueToBytes
+
+      local function registerType()
+        local customType = getCustomType(typeName)
+        if not customType then
+          customType = registerCustomTypeLua( typeName, 8, sharedResources.variantNumberBytesToValue, sharedResources.variantNumberValueToBytes, true, false )
+        end
+
+        assert( customType, 'Failed to register ' .. typeName )
+        sharedResources.customTypes.VariantNumber = customType
+        GDDEFS.GD_VARIANT_NUMBER_EXISTS = true
+      end
+
+      if inMainThread() then
+        registerType()
+      else
+        synchronize(registerType)
+      end
+
     end
 
     function GDD.Types.getObjectMeta(objAddr)
@@ -4957,22 +5055,285 @@
       return GDD.Containers.findMapEntryByName(headElement, funcName, GDD.Containers.getFunctionMapName, GDD.Containers.getFunctionMapLookupResult, GDD.Emitters.advanceFunctionMapElement)
     end
 
-    --- patch a function's code with the bytes starting at an arbitrary pos
-    ---@param funcObjAddr number
-    ---@param patchToBytes table
-    ---@param startPos number @0-based position to start patching from
-    function GDAPI.gd_patchFunction( funcObjAddr, patchToBytes, startPos  )
-      assert(type(funcObjAddr) == 'number', "Func addr has to be a number, instead got: " .. type(funcObjAddr))
-      assert(type(patchToBytes) == 'table', "Patch Bytes have to be a table, instead got: " .. type(patchToBytes))
+    -- ///---///--///---///--///---///--///--///---///--///---///--///---///--/// FUNC PATCHING
 
-      local position = startPos or 0x0
-      local funcCode = GDD.Functions.getCodeAddress(funcObjAddr)
-      if isNullOrNil(funcCode) then error("function code is invalid") end
+    --- Return process-local reversible function-patch registry
+    --- Detached process patches are discareded
+    function GDD.Patching.registry()
+      local registry = sharedResources.functionPatches
+      local processId = getOpenedProcessID()
 
-      for _, opcode in ipairs(patchToBytes) do
-        writeInteger( funcCode + position*4, opcode )
-        position=position+1
+      if registry.processId ~= processId then
+        registry.processId = processId
+        registry.nextId = 1
+        registry.active = {}
       end
+
+      return registry
+    end
+
+    --- Validate and copy a sequence of opcodes
+    ---@param opcodes table
+    ---@return table
+    function GDD.Patching.validateOpcodes(opcodes)
+      if type(opcodes) ~= 'table' or #opcodes == 0 then error('Patch opcodes must be a non-empty array', 2) end
+
+      local validated = {}
+      for index, opcode in ipairs(opcodes) do
+        if type(opcode) ~= 'number' or opcode % 1 ~= 0 or opcode < -0x80000000 or opcode > 0xFFFFFFFF then
+          error( ('Patch opcode %d is not a 32-bit integer'):format(index), 2 )
+        end
+        validated[index] = opcode & 0xFFFFFFFF
+      end
+
+      if #validated ~= #opcodes then error('Patch opcodes must be a dense array', 2) end
+      return validated
+    end
+
+    --- Read func opcode range
+    function GDD.Patching.readRange(address, opcodeCount)
+      assert( type(address) == 'number' and address ~= 0, 'Opcode range address must be non-zero' )
+      assert( type(opcodeCount) == 'number' and opcodeCount % 1 == 0 and opcodeCount > 0, 'Opcode count must be a positive integer' )
+
+      local opcodes = {}
+      for index = 1, opcodeCount do
+        local opcode = readInteger( address + (index - 1) * 4 )
+        if opcode == nil then error('Function bytecode range is unreadable', 2) end
+        opcodes[index] = opcode & 0xFFFFFFFF
+      end
+      return opcodes
+    end
+
+    function GDD.Patching.rangeEquals(address, expected)
+      assert(type(address) == 'number' and address ~= 0, 'Opcode range address must be non-zero')
+      local validated = GDD.Patching.validateOpcodes(expected)
+
+      for index, expectedOpcode in ipairs(validated) do
+        local opcode = readInteger( address + (index - 1) * 4 )
+        if opcode == nil then error('Function bytecode range is unreadable', 2) end
+        if (opcode & 0xFFFFFFFF) ~= expectedOpcode then return false end
+      end
+      return true
+    end
+
+    --- Write opcode range
+    function GDD.Patching.writeRange(address, opcodes)
+      assert(type(address) == 'number' and address ~= 0, 'Opcode range address must be non-zero')
+      local validated = GDD.Patching.validateOpcodes(opcodes)
+
+      for index, opcode in ipairs(validated) do
+        writeInteger( address + (index - 1) * 4, opcode )
+      end
+      if not GDD.Patching.rangeEquals(address, validated) then error('Function opcode write verification failed', 2) end
+      return true
+    end
+
+    local function patchRangesOverlap(leftAddress, leftCount, rightAddress, rightCount)
+      local leftSize = leftCount * 4
+      local rightSize = rightCount * 4
+      return leftAddress < rightAddress + rightSize and rightAddress < leftAddress + leftSize
+    end
+
+    function GDD.Patching.getFunctionMetadata(funcObjAddr)
+      assert(type(funcObjAddr) == 'number' and funcObjAddr ~= 0, 'Function address must be non-zero')
+      local codeAddress = GDD.Functions.getCodeAddress(funcObjAddr)
+      if isNullOrNil(codeAddress) then error('Function code is invalid', 2) end
+
+      local codeSize = readInteger(codeAddress - GDDEFS.SIZE_VECTOR)
+      if type(codeSize) ~= 'number' or codeSize % 1 ~= 0 or codeSize <= 0 then error('Function code vector size is invalid', 2) end
+
+      return
+      {
+        address = funcObjAddr,
+        codeAddress = codeAddress,
+        codeSize = codeSize,
+      }
+    end
+
+    function GDD.Patching.findOverlap(codeAddress, opcodeOffset, opcodeCount)
+      assert( type(codeAddress) == 'number' and codeAddress ~= 0, 'Function code address must be non-zero' )
+      assert( type(opcodeOffset) == 'number' and opcodeOffset % 1 == 0 and opcodeOffset >= 0, 'Patch offset must be a non-negative opcode index' )
+      assert( type(opcodeCount) == 'number' and opcodeCount % 1 == 0 and opcodeCount > 0, 'Patch opcode count must be a positive integer' )
+
+      local patchAddress = codeAddress + opcodeOffset * 4
+      for _, patch in pairs( GDD.Patching.registry().active ) do
+        if patch.active and patchRangesOverlap( patchAddress, opcodeCount, patch.address, patch.size ) then
+          return patch
+        end
+      end
+      return nil
+    end
+
+    function GDD.Patching.apply(metadata, patchOpcodes, opcodeOffset)
+      if type(metadata) ~= 'table' then error('Function metadata is required', 2) end
+      if type(metadata.address) ~= 'number' 
+         or metadata.address == 0
+         or type(metadata.codeAddress) ~= 'number'
+         or metadata.codeAddress == 0
+         or type(metadata.codeSize) ~= 'number'
+         or metadata.codeSize % 1 ~= 0
+         or metadata.codeSize <= 0
+      then
+        error('Function metadata is invalid', 2)
+      end
+
+      local validated = GDD.Patching.validateOpcodes(patchOpcodes)
+
+      opcodeOffset = opcodeOffset or 0
+      if type(opcodeOffset) ~= 'number' or opcodeOffset % 1 ~= 0 or opcodeOffset < 0 then error('Patch offset must be a non-negative opcode index', 2) end
+      if opcodeOffset + #validated > metadata.codeSize then error('Patch exceeds the function code vector size', 2) end
+
+      local conflictingPatch = GDD.Patching.findOverlap( metadata.codeAddress, opcodeOffset, #validated )
+      if conflictingPatch then error(('Patch overlaps active patch #%d'):format(conflictingPatch.id), 2) end
+
+      local patchAddress = metadata.codeAddress + opcodeOffset * 4
+      local originalOpcodes = GDD.Patching.readRange( patchAddress, #validated )
+
+      local patched, patchError = pcall(GDD.Patching.writeRange, patchAddress, validated)
+      if not patched then
+        local rolledBack, rollbackError = pcall(GDD.Patching.writeRange, patchAddress, originalOpcodes)
+        if not rolledBack then error( ('Function patch failed (%s); rollback also failed (%s)'):format( tostring(patchError), tostring(rollbackError) ), 2 )
+        end
+        error('Function patch failed; original opcodes were restored: ' .. tostring(patchError), 2)
+      end
+
+      return
+      {
+        functionAddress = metadata.address,
+        codeAddress = metadata.codeAddress,
+        codeSize = metadata.codeSize,
+        address = patchAddress,
+        offset = opcodeOffset,
+        size = #validated,
+        originalOpcodes = originalOpcodes,
+        patchedOpcodes = validated,
+        active = true,
+      }
+    end
+
+    function GDD.Patching.restore(patch, force)
+      if type(patch) ~= 'table'
+         or type(patch.functionAddress) ~= 'number'
+         or type(patch.codeAddress) ~= 'number'
+         or type(patch.address) ~= 'number'
+         or type(patch.originalOpcodes) ~= 'table'
+         or #patch.originalOpcodes == 0
+         or type(patch.patchedOpcodes) ~= 'table'
+         or #patch.patchedOpcodes ~= #patch.originalOpcodes
+         or patch.size ~= #patch.originalOpcodes
+         or type(patch.active) ~= 'boolean'
+      then
+        error('Invalid function patch handle', 2)
+      end
+      if force ~= nil and type(force) ~= 'boolean' then error('Force option must be boolean', 2) end
+
+      if patch.active == false then return true end
+
+      if not force then
+
+        if GDD.Functions.getCodeAddress(patch.functionAddress) ~= patch.codeAddress then
+          error('Function code vector moved after patching; pass force=true to restore the captured address', 2)
+        end
+
+        if not GDD.Patching.rangeEquals(patch.address, patch.patchedOpcodes or {}) then
+          error('Patched function code changed after patching; pass force=true to overwrite it', 2)
+        end
+
+      end
+
+      GDD.Patching.writeRange(patch.address, patch.originalOpcodes)
+
+      patch.active = false
+      return true
+    end
+
+    --- Patch opcodes, return handle
+    ---@param funcObjAddr number
+    ---@param patchOpcodes table
+    ---@param startPos number|nil @ zero-based opcode index
+    ---@return table
+    function GDAPI.gd_patchFunction(funcObjAddr, patchOpcodes, startPos)
+      assert(type(funcObjAddr) == 'number' and funcObjAddr ~= 0, 'Function address must be non-zero')
+
+      local metadata = GDD.Patching.getFunctionMetadata(funcObjAddr)
+      local patch = GDD.Patching.apply( metadata, patchOpcodes, startPos )
+
+      local registry = GDD.Patching.registry()
+      patch.id = registry.nextId
+      patch.processId = registry.processId
+      registry.nextId = registry.nextId + 1
+      registry.active[patch.id] = patch
+      return patch
+    end
+
+    --- Replace 1st opcode with OPCODE_END
+    ---@param funcObjAddr number
+    ---@return table
+    function GDAPI.gd_nopFunction(funcObjAddr)
+      assert(type(funcObjAddr) == 'number' and funcObjAddr ~= 0, 'Function address must be non-zero')
+
+      local endOpcode = GDFunc and GDFunc.FUNC_OPCODE_END
+      if type(endOpcode) ~= 'number' then error('OPCODE_END is unavailable for the active version profile', 2) end
+
+      return GDAPI.gd_patchFunction( funcObjAddr, { endOpcode }, 0 )
+    end
+
+    function GDAPI.gd_restoreFunctionPatch(patch, options)
+      if type(patch) ~= 'table' then error('Function patch handle is required', 2) end
+      if options ~= nil and type(options) ~= 'table' then error('Restore options must be a table', 2) end
+
+      local registry = GDD.Patching.registry()
+
+      --  deferred handle/cancel pending
+      if patch.kind == 'functionPatchSubscription' then
+        if patch.processId ~= registry.processId then error('Function patch subscription belongs to another process', 2) end
+
+        if type(patch.patch) == 'table' then
+          patch = patch.patch
+        elseif patch.cancelled then
+          return true
+        elseif not patch.completed and type(patch.cancel) == 'function' then
+          patch.cancel()
+          return true
+        else
+          error('Function patch subscription has no patch handle', 2)
+        end
+      end
+
+      if patch.processId ~= registry.processId then error('Function patch belongs to another process', 2) end
+      if not patch.id or registry.active[patch.id] ~= patch then error('Function patch is not owned by this dumper instance', 2) end
+
+      GDD.Patching.restore( patch, options and options.force == true )
+
+      registry.active[ patch.id ] = nil
+      return true
+    end
+
+    function GDAPI.gd_restoreAllFunctionPatches(options)
+      if options ~= nil and type(options) ~= 'table' then error('Restore options must be a table', 2) end
+
+      local registry = GDD.Patching.registry()
+      local patches = {}
+      for _, patch in pairs(registry.active) do patches[#patches + 1] = patch end
+      table.sort( patches, function(left, right) return left.id > right.id end )
+
+      local restoredCount = 0
+      for _, patch in ipairs(patches) do
+        GDAPI.gd_restoreFunctionPatch( patch, options )
+        restoredCount = restoredCount + 1
+      end
+      return restoredCount
+    end
+
+    function GDAPI.gd_getFunctionPatches(funcObjAddr)
+      if funcObjAddr ~= nil then assert(type(funcObjAddr) == 'number' and funcObjAddr ~= 0, 'Function address must be non-zero') end
+
+      local patches = {}
+      for _, patch in pairs(GDD.Patching.registry().active) do
+        if funcObjAddr == nil or patch.functionAddress == funcObjAddr then patches[#patches + 1] = patch end
+      end
+      table.sort( patches, function(left, right) return left.id < right.id end )
+      return patches
     end
 
     --- returns a function constant value ptr and its CE type
@@ -6516,6 +6877,36 @@
       return GD_DUMP_MONITOR_NODES[nodeName]
     end
 
+    --- gets all currently discovered Nodes using a script
+    ---@param nodeName string
+    ---@return table
+    function GDAPI.gd_getDumpedNodes(nodeName)
+      assert( type(nodeName) == "string", 'Node name should be a string, instead got: ' .. type(nodeName) )
+      GDD.Utils.requireOffsetsDefined()
+
+      local instances
+
+      if GD_DUMP_MONITOR_NODE_INSTANCES_ABS then
+        instances = GD_DUMP_MONITOR_NODE_INSTANCES_ABS[nodeName]
+      end
+      
+      if instances == nil and GD_DUMP_MONITOR_NODE_INSTANCES then
+        instances = GD_DUMP_MONITOR_NODE_INSTANCES[nodeName]
+      end
+
+      local result = {}
+
+      if instances == nil then
+        return result
+      end
+
+      for i = 1, #instances do
+        result[i] = instances[i]
+      end
+
+      return result
+    end
+
     --- prints all gathered nodeNames
     function GDAPI.gd_printDumped()
       GDD.Utils.requireOffsetsDefined()
@@ -6725,6 +7116,7 @@
 
       -- check if UTF32LE string type reged, otherwise define it
       GDD.Types.checkGDStringType()
+      GDD.Types.checkGDVariantNumberType()
 
       -- disable show on print
       GDD.Utils.disablePrintPopup()
@@ -6767,6 +7159,7 @@
   -- objects
   gd_mono_getObjectFromNode = GDAPI.gd_mono_getObjectFromNode
   gd_getDumpedNode = GDAPI.gd_getDumpedNode
+  gd_getDumpedNodes = GDAPI.gd_getDumpedNodes
   gd_registerNodeOffsets = GDAPI.gd_registerNodeOffsets
   gd_getObjectName = GDAPI.getGDObjectName
   gd_getNodeNameFromScript = GDAPI.gd_getNodeNameFromScript
@@ -6785,6 +7178,10 @@
   gd_callp = GDAPI.gd_callp
   gd_callFunctionFromNode = GDAPI.gd_callFunctionFromNode
   gd_patchFunction = GDAPI.gd_patchFunction
+  gd_nopFunction = GDAPI.gd_nopFunction
+  gd_restoreFunctionPatch = GDAPI.gd_restoreFunctionPatch
+  gd_restoreAllFunctionPatches = GDAPI.gd_restoreAllFunctionPatches
+  gd_getFunctionPatches = GDAPI.gd_getFunctionPatches
   gd_getFunctionFromNode = GDAPI.gd_getFunctionFromNode
   gd_getNodeConstPtr = GDAPI.getNodeConstPtr
   gd_getFunctionConstPtr = GDAPI.gd_getFunctionConstPtr
@@ -6802,6 +7199,8 @@
   gd_run_subscribeRegisterNodeSelectively = nil -- GDNodeMonitor.lua
   gd_run_subscribeRecompileScript = nil -- GDNodeMonitor.lua
   gd_run_subscribeRevertScript = nil -- GDNodeMonitor.lua
+  gd_run_subscribePatchFunction = nil -- GDNodeMonitor.lua
+  gd_run_subscribeNopFunction = nil -- GDNodeMonitor.lua
   gd_run_getSubscriberID = nil -- GDNodeMonitor.lua
   gd_monitor_pause = nil -- GDNodeMonitor.lua
   gd_monitor_resume = nil -- GDNodeMonitor.lua

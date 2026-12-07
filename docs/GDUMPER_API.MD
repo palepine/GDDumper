@@ -27,6 +27,18 @@ For the moment being, the doc isn't complete and features only most useful funct
 - `gd_getDumpedNode(nodeScriptName)`
 > If a node with this nodeScript name was discovered, returns its currently discovered address. The address might be any instance of the script that's attached to the root.
 
+- `gd_getDumpedNodes(nodeScriptName)`
+> Queries and returns currently discovered node addresses using the script.
+    
+    Notes:
+    - returns an empty table on no matching instances found.
+
+  ```lua
+  for _, nodeAddr in ipairs( gd_getDumpedNodes( 'NPCScript' ) ) do
+    print( string.format( 'npc instance: %X', nodeAddr) )
+  end
+  ```
+
 - `gd_registerNodeOffsets( nodeScriptName, namespace )`
 > Registers Variant offsets of the respective nodeScript name as `nodescriptname.healthfield` symbol whose value is the respective offset in the `Vector<Variant> members`.
 
@@ -122,17 +134,54 @@ For the moment being, the doc isn't complete and features only most useful funct
   gd_run_subscribeRevertScript('scripts.player')
   ```
 
+- `gd_run_subscribePatchFunction( gdScriptName, funcName, patchOpcodes, startPos, memrec )`
+> patch a function as soon as the Node Monitor finds a node using the requested script. `startPos` is a zero-based opcode index. Returns the subscriber ID and deferred patch handle for `gd_restoreFunctionPatch`
+
+  > Notes:
+  >1) The subscription auto-removes after the func is found and patched
+  >2) If a memrec is passed, it is activated after patching
+
+  ```lua
+  local subId, state = gd_run_subscribePatchFunction( 'scripts.player', '_physics_process', { 0x01 }, 0 )
+
+  -- restore after it fired or cancel while it is still pending
+  gd_restoreFunctionPatch( state )
+  ```
+
+- `gd_run_subscribeNopFunction( gdScriptName, funcName, memrec )`
+> patch the function to return on entry as soon as the function is available. Similar to `gd_run_subscribePatchFunction`
+
+  ```lua
+  local subId, state = gd_run_subscribeNopFunction( 'scripts.player', '_process' )
+  ```
+
 ## Script
 
-- `gd_patchFunction( funcObjAddr, patchToBytes, startPos )`
-> patches the function's bytecode to the bytes passed
+- `gd_patchFunction( funcObjAddr, patchOpcodes, startPos )`
+> patch function opcodes and return a patch handle to undo the patch. `startPos` is a 0-based opcode index
+
   ```lua
-  local toPatchBytes = { 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF }
-  local originalBytes = { 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF }
-  local funcAddr = gd_getFunctionFromNode( gd_getDumpedNode('Glogal'), '_process' )
-  gd_patchFunction( funcAddr , toPatchBytes ) -- startPos would default to 0
-  -- gd_patchFunction( funcAddr , originalBytes ) -- restore the bytes
+  local funcAddr = gd_getFunctionFromNode( gd_getDumpedNode('Global'), '_process' )
+  local patch = gd_patchFunction( funcAddr, { 0xDEADBEEF }, 0 )
+
+  gd_restoreFunctionPatch(patch) -- restore
   ```
+
+- `gd_nopFunction( funcObjAddr )`
+> patch the function to return on entry, returns a patch handle for reversal.
+
+  ```lua
+  local patch = gd_nopFunction(funcAddr)
+  ```
+
+- `gd_restoreFunctionPatch( patch, options )`
+> restore a patch via a handle. Restoration normally refuses overwriting code changed after patching; `{ force = true }` changes behavior
+
+- `gd_restoreAllFunctionPatches( options )`
+> restore all patches.
+
+- `gd_getFunctionPatches( funcObjAddr )`
+> return active patch handles for 1 function.
 
 - `gd_getFunctionFromNode( nodeAddr, funcName )`
 > gets the func from the respective node via its name (example above)
