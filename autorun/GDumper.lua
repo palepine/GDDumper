@@ -24,6 +24,7 @@
   -- TODO: explore how timeconsuming would it be to pull off what gdsdecomp does with token streams for runtime decompilation and runtime re-compilation
   -- TODO: ObjectDB inspection
   -- TODO: selective dynamic address dump for a node's variants (arrays/dictionaries)
+  -- TODO: hide all internal api
 
 -- ///---///--///---///--///---///--///--///---///--///---///--///---///--///--///--/// PRIVATE OBJECT GRAPH
   local GDD =
@@ -6894,7 +6895,7 @@
       end
 
       local result = {}
-      
+
       if instances == nil then
         return result
       end
