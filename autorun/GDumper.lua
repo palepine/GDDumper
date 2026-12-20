@@ -25,6 +25,7 @@
   -- TODO: ObjectDB inspection
   -- TODO: selective dynamic address dump for a node's variants (arrays/dictionaries)
   -- TODO: hide all internal api
+  -- TODO: add container (iteration) api
 
 -- ///---///--///---///--///---///--///--///---///--///---///--///---///--///--///--/// PRIVATE OBJECT GRAPH
   local GDD =
@@ -697,8 +698,9 @@
         if GDD.Objects.checkForGDScript(baseaddr) and isVtable( getVtable(baseaddr) ) then
           dumpedDissectorNodes = {} -- redundant?
           -- safe to assume, that's a starting point
-          local nodeName = gd_getNodeName(baseaddr)
-          if nodeName == 'N??' then nodeName = gd_getNodeNameFromScript(baseaddr) end
+          local nodeName = gd_getNodeNameFromScript(baseaddr)
+          if nodeName == 'N??' then nodeName = gd_getNodeName(baseaddr) end
+
           nodeName = nodeName and nodeName or 'Anon Node'
           struct.Name = ' Node: ' .. nodeName
           local scriptInstStructElem = struct.addElement()
@@ -5991,11 +5993,10 @@
       options = options or {}
       local readEntry = GDD.Readers.readArrayContainerEntry
       local formatEntry = GDD.Containers.formatArrayEntry
+
       for varIndex = 0, arrVectorSize - 1 do
         local entry = readEntry(arrVectorAddr, varIndex, variantArrSize, options.bNeedStructOffset)
-        if isNullOrNil(entry.variantPtr) then
-          goto continue
-        end
+        if isNullOrNil(entry.variantPtr) then goto continue end
         local formatted = formatEntry(entry)
         local contextTable =
         {
