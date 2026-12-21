@@ -46,13 +46,16 @@ For the moment being, the doc isn't complete and features only most useful funct
   > 1. requires a runtime object with the respective script constructed and present in the root tree
   > 2. Use case: creating consistent address tables in case script members change across versions
   > 3. Specifying namespace doesn't do anything meaningful except for adding `somenamespace.nodescriptname.healthfield` to avoid symbol collisions.
+  > 4. Returns `true` when every member has a concrete runtime type across the discovered instances or `false` while at least one remains `NIL` everywhere (groups excluded).
 
   ```lua
   gd_registerNodeOffsets('Globals') -- then some pointer may feature Globals.isGrounded
   ```
 
 - `gd_node_registerVariantsSelectively`
-> Same as `gd_registerNodeOffsets`, but registers specific fields only to avoid a fat symbol table.
+> Same as `gd_registerNodeOffsets`, but registers specific fields only.
+
+  > Returns the same all-fields-resolved boolean for the selected fields.
 
   ```lua
   local fields =
@@ -89,10 +92,10 @@ For the moment being, the doc isn't complete and features only most useful funct
   ```
 
 - `gd_run_subscribeRegisterNode( nodeName, memrec )`
-> subscribe the following node to be registered as soon as it becomes available. Passing a memrec is optional.
+> Subscribe a node script for offset registration as soon as an instance becomes available. All live instances are checked when resolving runtime Variant types. Passing a memrec is optional.
 
   > Notes: 
-  >1) No need to unsubscribe, it unsubscribes once registered
+  >1) Fields are registered immediately, but the subscription remains active while any real field is `NIL` in every live instance.
   >2) if a memrec object is passed, it will become activated upon node being registered; if it's a header/group with an address, it will be filled in
 
   ```lua
@@ -100,10 +103,10 @@ For the moment being, the doc isn't complete and features only most useful funct
   ```
 
 - `gd_run_subscribeRegisterNodeSelectively( nodeName, variantNameTable, memrec )`
-> does same thing as `gd_run_subscribeRegisterNode` but with selected variants only
+> Same as `gd_run_subscribeRegisterNode`, but only for the selected variants.
 
   > Notes: 
-  >1) No need to unsubscribe, it unsubscribes once registered
+  >1) No need to unsubscribe manually unless a selected field is expected to remain `NIL` indefinitely
   >2) if a memrec object is passed, it will become activated upon node being registered; if it's a header/group with an address, it will be filled in
 
   ```lua

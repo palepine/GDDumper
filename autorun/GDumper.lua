@@ -801,10 +801,18 @@
         -- namespace = (namespace and namespace ~= '' and namespace .. '.') or ''
 
         local iterateForNamedField = GDD.Variants.iterateForNamedField
+        local fields = {}
+
         for _, fieldName in ipairs(variantNameTable) do
           local field = iterateForNamedField(nodeAddr, fieldName)
-          if field then registerSymbol( nodeName .. '.' .. field.Name , field.Offset , true ) end
+          if field then fields[#fields + 1] = field end
         end
+
+        local nodeAddresses = gd_getDumpedNodes(nodeName)
+        if #nodeAddresses == 0 then
+          nodeAddresses[1] = nodeAddr
+        end
+        return GDD.Variants.registerFieldOffsetSymbols(nodeName .. '.', fields, nodeAddresses)
       end
 
       --- register our own structure dissector callback
@@ -6153,6 +6161,7 @@
         fields[index] = {}
         -- fields[index].Index = entry.Index
         fields[index].Name = entry.name
+        fields[index].Index = entry.index
         fields[index].Offset = entry.offsetToValue
         fields[index].Sizeof = sizeOfVariant
         fields[index].Type = entry.typeId
@@ -6185,6 +6194,7 @@
 
         if entry.name == variantName then
           field.Name = entry.name
+          field.Index = entry.index
           field.Offset = entry.offsetToValue
           field.Sizeof = sizeOfVariant
           field.Type = entry.typeId
@@ -6195,6 +6205,106 @@
         index = index+1
       until (mapElement == 0)
       return nil
+    end
+
+    --- if a member map entry is compiler-generated metadata for an export group/subgroup/category
+    ---@param fieldName string
+    ---@return boolean
+    function GDD.Variants.isSyntheticGroupField(fieldName)
+      return type(fieldName) == 'string' and fieldName:match('^@group_%d+_') ~= nil
+    end
+
+    --- Resolves each field's runtime type across every live instance.
+    --- Object wins when instances disagree (due to variant payload)
+    --- NIL field temporarily uses object value offset until unresolved,
+    --- Synthetic group entries remain NIL w/o stalling subscriptions.
+    ---@param fields table
+    ---@param nodeAddresses table
+    ---@return boolean allResolved
+    function GDD.Variants.resolveFieldTypesAcrossNodes(fields, nodeAddresses)
+      local nilType = GDD.Types.getGDTypeEnumFromName('NIL')
+      local objectType = GDD.Types.getGDTypeEnumFromName('OBJECT')
+      local variantSize = GDDEFS.SIZEOF_VARIANT
+
+      local vectors = {}
+      local allResolved = true
+
+      local isSyntheticGroupField = GDD.Variants.isSyntheticGroupField
+      local getNodeVector = GDD.Variants.getNodeVector
+      local isValidVariantType = GDD.Types.isValidVariantType
+      local getVariantValueOffset = GDD.Types.getVariantValueOffset
+      local provisionalObjectOffset = getVariantValueOffset(objectType)
+
+      for _, field in pairs(fields) do
+        if isSyntheticGroupField(field.Name) then
+          field.Type = nilType
+          goto nextField
+        end
+
+        local resolvedType
+        local fieldOffset = field.Index * variantSize
+
+        for _, nodeAddr in ipairs(nodeAddresses) do
+          local vectorInfo = vectors[nodeAddr]
+
+          if vectorInfo == nil then
+            local vectorPtr, vectorSize = getNodeVector(nodeAddr)
+
+            vectorInfo =
+            {
+              ptr = vectorPtr or 0,
+              size = vectorSize or 0
+            }
+
+            vectors[nodeAddr] = vectorInfo
+          end
+
+          if vectorInfo.ptr == 0 or field.Index >= vectorInfo.size then goto nextNode end
+
+          local runtimeType = readInteger(vectorInfo.ptr + fieldOffset)
+
+          if not isValidVariantType(runtimeType) or runtimeType == nilType then goto nextNode end
+
+          if runtimeType == objectType then
+            resolvedType = objectType
+            break
+          end
+
+          resolvedType = resolvedType or runtimeType
+
+          ::nextNode::
+        end
+
+        if resolvedType == nil then
+          allResolved = false
+          field.Type = nilType
+          field.Offset = fieldOffset + provisionalObjectOffset
+          goto nextField
+        end
+
+        field.Type = resolvedType
+        field.Offset = fieldOffset + getVariantValueOffset(resolvedType)
+
+        ::nextField::
+      end
+
+      return allResolved
+    end
+
+    ---@param symbolPrefix string
+    ---@param fields table
+    ---@param nodeAddresses table
+    ---@return boolean allResolved
+    function GDD.Variants.registerFieldOffsetSymbols(symbolPrefix, fields, nodeAddresses)
+      local allResolved = GDD.Variants.resolveFieldTypesAcrossNodes(fields, nodeAddresses)
+
+      for _, field in pairs(fields) do
+        local symbolName = symbolPrefix .. field.Name
+        unregisterSymbol(symbolName)
+        registerSymbol(symbolName, field.Offset, true)
+      end
+
+      return allResolved
     end
 
     --- nodeAddr and owner to append to
@@ -6837,14 +6947,14 @@
 
     function GDAPI.gd_registerNodeOffsets(nodeName, namespace)
       local nodeAddr = gd_getDumpedNode( nodeName )
-      if isNullOrNil(nodeAddr) then error('node addr not found') end
+      if isNullOrNil(nodeAddr) then return false end -- error('node addr not found')
       namespace = (namespace and namespace ~= '' and namespace .. '.') or ''
 
       local classFields = {}
       if GDDEFS.MONO and GDD.Objects.checkScriptType(nodeAddr) == GDDEFS.SCRIPT_TYPES["CS"] then
         local GDSI = GDD.Objects.getNodeGDScriptInstance(nodeAddr) or 0x0
         local clrDataAddr = readPointer( readPointer( GDSI + GDDEFS.CLR_PTR ) )
-        if isNullOrNil(clrDataAddr) then error('clr data invalid') end
+        if isNullOrNil(clrDataAddr) then return false end -- error('clr data invalid')
         if DataSource.DotNetDataCollector==nil then
           DataSource={}
           DataSource.DotNetDataCollector = getDotNetDataCollector() -- shouldn't get messy?
@@ -6857,10 +6967,21 @@
         classFields = gd_node_enumVariants( nodeAddr )
       end
 
-      if not (classFields) or next(classFields)==nil then error('node isn\'t dumped or constructed yet, try again later') end
+      if not (classFields) or next(classFields)==nil then return false end -- error('node isn\'t dumped or constructed yet, try again later')
 
-      for _ , field in pairs(classFields) do
-        registerSymbol( namespace .. nodeName .. '.' .. field.Name , field.Offset , true )
+      if GDDEFS.MONO and GDD.Objects.checkScriptType(nodeAddr) == GDDEFS.SCRIPT_TYPES["CS"] then
+        for _, field in pairs(classFields) do
+          registerSymbol(namespace .. nodeName .. '.' .. field.Name, field.Offset, true)
+        end
+        return true
+      else
+
+        local nodeAddresses = gd_getDumpedNodes(nodeName)
+        if #nodeAddresses == 0 then
+          nodeAddresses[1] = nodeAddr
+        end
+
+        return GDD.Variants.registerFieldOffsetSymbols(namespace .. nodeName .. '.', classFields, nodeAddresses)
       end
     end
 

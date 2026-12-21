@@ -779,24 +779,25 @@ function Module.install(GDD)
 
     local subName = 'mr_' .. nodeName
     local subId
+    local activated = false
 
     subId = GDDEFS.Monitor:onRunFinished(subName, function(event)
-      local nodeAddr = event.nodesAbs[nodeName]
-      if isNullOrNil(nodeAddr) then
-        nodeAddr = event.nodes[nodeName]
-      end
+      local nodeAddr = findNodeByScriptName(event, nodeName)
 
       if nodeAddr then
-        gd_registerNodeOffsets(nodeName)
+        local allResolved = gd_registerNodeOffsets(nodeName)
 
-        if memrec ~= nil and memrec.getClassName and memrec.getClassName() == 'TMemoryRecord' then
+        if not activated and memrec ~= nil and memrec.getClassName and memrec.getClassName() == 'TMemoryRecord' then
           synchronize(function()
             if memrec.IsAddressGroupHeader then memrec.Address = string.format('%X', nodeAddr) end
             memrec.Active = true
           end)
         end
+        activated = true
 
-        GDDEFS.Monitor:offRunFinished(subId)
+        if allResolved then
+          GDDEFS.Monitor:offRunFinished(subId)
+        end
       end
     end)
 
@@ -808,21 +809,23 @@ function Module.install(GDD)
 
     local subName = 'mr_' .. nodeName
     local subId
+    local activated = false
 
     subId = GDDEFS.Monitor:onRunFinished(subName, function(event)
-      local nodeAddr = event.nodes[nodeName]
+      local nodeAddr = findNodeByScriptName(event, nodeName)
 
       if nodeAddr then
-        gd_node_registerVariantsSelectively(nodeName, variantNameTable)
+        local allResolved = gd_node_registerVariantsSelectively(nodeName, variantNameTable)
 
-        if memrec ~= nil and memrec.getClassName and memrec.getClassName() == 'TMemoryRecord' then
+        if not activated and memrec ~= nil and memrec.getClassName and memrec.getClassName() == 'TMemoryRecord' then
           synchronize(function()
             memrec.Address = string.format('%X', nodeAddr)
             memrec.Active = true
           end)
         end
+        activated = true
 
-        GDDEFS.Monitor:offRunFinished(subId)
+        if allResolved then GDDEFS.Monitor:offRunFinished(subId) end
       end
     end)
 
